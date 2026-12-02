@@ -1,4 +1,22 @@
 typedef Row = Map<String, dynamic>;
+bool comparableWorkLoads(Row exercise) {
+  final details = exercise['setDetails'] as List?;
+  if (details == null) return true;
+  final loads = details
+      .where((r) => r['kind'] == 'work')
+      .map((r) => r['load'])
+      .toSet();
+  final equipment = catalogue[exercise['name']]?.$1;
+  final weighted = {
+    'dumbbells',
+    'machines',
+    'cable',
+    'assisted pull-up',
+    'assisted dip',
+  }.contains(equipment);
+  return loads.length == 1 && (!weighted || loads.first != null);
+}
+
 const equipment = {
   'rack',
   'barbell',
@@ -212,6 +230,7 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
         final pain = last['pain'] as num?, next = last['next'] as num?;
         final actual = last['sets'] as List? ?? [];
         final met =
+            comparableWorkLoads(last) &&
             last['status'] == 'completed' &&
             actual.length == (last['plannedSets'] ?? sets) &&
             actual.every((v) => v >= reps);
@@ -325,6 +344,7 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
                   .takeWhile(
                     (e) =>
                         e['stage'] == stage &&
+                        comparableWorkLoads(e) &&
                         e['status'] == 'completed' &&
                         e['next'] == 0 &&
                         (e['pain'] ?? 10) <= 3 &&

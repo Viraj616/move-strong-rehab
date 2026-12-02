@@ -253,6 +253,7 @@ class _GymState extends State<GymApp> {
                                   builder: (_) => Session(
                                     day: old?['plan'] ?? day,
                                     old: old,
+                                    history: logs,
                                     options: plan,
                                   ),
                                 ),
@@ -395,11 +396,15 @@ class _GymState extends State<GymApp> {
                         for (final e in r['exercises'])
                           if (e['name'] == name)
                             ListTile(
-                              title: Text(
-                                "${r['date']} · ${e['sets']} ${e['unit']}",
-                              ),
-                              subtitle: Text(
-                                "${name.startsWith('Assisted') ? 'Assistance' : 'Load'} ${e['load'] ?? '—'} kg · shoulder during ${e['pain'] ?? '—'}, next morning ${e['next'] ?? '—'}",
+                              title: Text(r['date']),
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  SetHistory(e),
+                                  Text(
+                                    "Shoulder during ${e['pain'] ?? '—'}, next morning ${e['next'] ?? '—'}",
+                                  ),
+                                ],
                               ),
                             ),
                     ],
@@ -455,8 +460,12 @@ class _GymState extends State<GymApp> {
                       for (final e in l['exercises'])
                         ListTile(
                           title: Text(e['name']),
-                          subtitle: Text(
-                            "${e['sets']} · ${e['load'] ?? 'bodyweight'} · shoulder ${e['pain'] ?? '—'}/10",
+                          subtitle: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SetHistory(e),
+                              Text("Shoulder ${e['pain'] ?? '—'}/10"),
+                            ],
                           ),
                         ),
                     ],
@@ -490,11 +499,13 @@ class Session extends StatefulWidget {
   final Row day;
   final Row? old;
   final List<Row> options;
+  final List<Row> history;
   const Session({
     super.key,
     required this.day,
     this.old,
     this.options = const [],
+    this.history = const [],
   });
   @override
   State<Session> createState() => _SessionState();
@@ -521,6 +532,22 @@ class _SessionState extends State<Session> {
             },
       ),
     );
+  }
+
+  Widget earlierSets(Row exercise) {
+    final dates =
+        widget.history
+            .where((d) => d['date'].compareTo(log['date']) < 0)
+            .toList()
+          ..sort((a, b) => b['date'].compareTo(a['date']));
+    final entries = [
+      for (final d in dates)
+        for (final past in d['exercises'])
+          if (past['name'] == exercise['name'] && recordedSets(past).isNotEmpty)
+            ListTile(title: Text(d['date']), subtitle: SetHistory(past)),
+    ];
+    if (entries.isEmpty) return const SizedBox.shrink();
+    return ExpansionTile(title: const Text('Set history'), children: entries);
   }
 
   Widget field(
@@ -614,15 +641,10 @@ class _SessionState extends State<Session> {
                           onChanged: (v) => setState(() => e['skillReady'] = v),
                         ),
                       SetEntry(e),
-                      field(
-                        e,
-                        'load',
-                        e['name'].startsWith('Assisted')
-                            ? 'Assistance (kg)'
-                            : 'Load (kg)',
-                        numeric: true,
-                      ),
+                      earlierSets(e),
+                      const SizedBox(height: 12),
                       field(e, 'rir', 'RIR', numeric: true, max: 10),
+                      const SizedBox(height: 10),
                       field(
                         e,
                         'pain',
@@ -630,6 +652,7 @@ class _SessionState extends State<Session> {
                         numeric: true,
                         max: 10,
                       ),
+                      const SizedBox(height: 10),
                       field(
                         e,
                         'next',

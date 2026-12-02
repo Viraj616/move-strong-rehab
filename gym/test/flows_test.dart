@@ -28,12 +28,21 @@ void main() {
       await launch(t);
       await tap(t, 'Pull + core');
       final fields = find.byType(TextFormField);
-      for (final pair in [(0, '6'), (1, '5'), (2, '4')]) {
+      await tap(t, 'Warm-up');
+      for (final pair in [
+        (0, '30'),
+        (1, '10'),
+        (2, '20'),
+        (3, '6'),
+        (4, '15'),
+        (5, '5'),
+        (6, '12.5'),
+        (7, '4'),
+      ]) {
         await t.ensureVisible(fields.at(pair.$1));
         await t.enterText(fields.at(pair.$1), pair.$2);
       }
       for (final item in [
-        ('Assistance (kg)', '20'),
         ('RIR', '3'),
         ('Shoulder during (0–10)', '2'),
         ('Shoulder next morning (0–10)', '0'),
@@ -68,7 +77,13 @@ void main() {
       ]);
       final e = saved['exercises'].first;
       expect(e['sets'], [6, 5, 4]);
-      expect(e['load'], 20);
+      expect(e['load'], isNull);
+      expect(e['setDetails'], [
+        {'kind': 'warmup', 'number': 1, 'load': 30, 'value': 10},
+        {'kind': 'work', 'number': 1, 'load': 20, 'value': 6},
+        {'kind': 'work', 'number': 2, 'load': 15, 'value': 5},
+        {'kind': 'work', 'number': 3, 'load': 12.5, 'value': 4},
+      ]);
       expect(e['rir'], 3);
       expect(e['pain'], 2);
       expect(e['next'], 0);
