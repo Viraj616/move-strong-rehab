@@ -45,7 +45,6 @@ void main() {
       for (final item in [
         ('RIR', '3'),
         ('Shoulder during (0–10)', '2'),
-        ('Shoulder next morning (0–10)', '0'),
       ]) {
         final f = find
             .byWidgetPredicate(
@@ -86,7 +85,8 @@ void main() {
       ]);
       expect(e['rir'], 3);
       expect(e['pain'], 2);
-      expect(e['next'], 0);
+      expect(e['next'], isNull);
+      expect(find.text('Shoulder next morning (0-10)'), findsNothing);
     },
   );
   testWidgets('profile starting weight and retests persist edits', (t) async {

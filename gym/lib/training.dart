@@ -1,4 +1,91 @@
+import 'dart:math' as math;
+
 typedef Row = Map<String, dynamic>;
+
+bool loadsShoulder(String name) => !const {
+  'Seated leg press',
+  'Glute bridge',
+  'Single-leg glute bridge',
+  'Easy run',
+}.contains(name);
+
+bool hasWork(Row e) =>
+    e['status'] != 'skipped' &&
+    (e['sets'] as List? ?? []).any((v) => v is num && v > 0);
+
+bool hasTraining(Row day) =>
+    day['actual'] != 'Missed' &&
+    (day['exercises'] as List? ?? []).cast<Row>().any(hasWork);
+
+// The workout-level answer applies only to this exposure. Never populate
+// historical pain scores from it or override an explicit adverse response.
+Row? pendingShoulderCheck(List<Row> logs, String today) {
+  final start = dayKey(
+    DateTime.parse('${today}T00:00:00Z').subtract(const Duration(days: 7)),
+  );
+  final prior =
+      logs
+          .where(
+            (d) =>
+                d['date'].compareTo(today) < 0 &&
+                d['date'].compareTo(start) >= 0 &&
+                d['actual'] != 'Missed' &&
+                (d['exercises'] as List).cast<Row>().any(
+                  (e) => loadsShoulder(e['name']) && hasWork(e),
+                ),
+          )
+          .toList()
+        ..sort((a, b) => a['date'].compareTo(b['date']));
+  final last = prior.lastOrNull;
+  if (last == null || last['shoulderResponse'] != null) return null;
+  return (last['exercises'] as List).cast<Row>().any(
+        (e) => hasWork(e) && loadsShoulder(e['name']) && e['next'] == null,
+      )
+      ? last
+      : null;
+}
+
+bool recovered(Row e) =>
+    !['sore', 'worse'].contains(e['response']) &&
+    (e['next'] == 0 || (e['next'] == null && e['response'] == 'settled'));
+
+bool concern(Row e) =>
+    (e['pain'] ?? 0) > 3 ||
+    (e['next'] ?? 0) > 0 ||
+    e['flag'] == true ||
+    ['sore', 'worse'].contains(e['response']);
+
+bool sameSlot(Row day, int index, String name) =>
+    name != 'Cable row' ||
+    day['actual'] == null ||
+    day['actual'] == schedule[index];
+
+Row exposure(Row day, Row e) {
+  final reference = (day['plan']?['targets'] as List? ?? [])
+      .where((t) => t['name'] == e['name'])
+      .firstOrNull;
+  return {
+    ...e,
+    'date': day['date'],
+    'difficulty': day['difficulty'],
+    'prescribedLoad': reference?['load'],
+    if (loadsShoulder(e['name'])) 'response': day['shoulderResponse'],
+  };
+}
+
+num? conservativeLoad(Row e) {
+  final assisted = e['name'].toString().startsWith('Assisted');
+  final weights = <num>[
+    if (e['load'] is num) e['load'],
+    for (final s in e['setDetails'] ?? [])
+      if (s['kind'] == 'work' && s['load'] is num) s['load'],
+    if (e['prescribedLoad'] is num) e['prescribedLoad'],
+  ];
+  return weights.isEmpty
+      ? null
+      : weights.reduce(assisted ? math.max : math.min);
+}
+
 bool comparableWorkLoads(Row exercise) {
   final details = exercise['setDetails'] as List?;
   if (details == null) return true;
@@ -180,9 +267,8 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
   final tired = recent.where((r) => (r['fatigue'] ?? 0) >= 8).length >= 2;
   final soreDays = recent
       .where(
-        (r) => (r['exercises'] as List? ?? []).any(
-          (e) => (e['pain'] ?? 0) > 3 || (e['next'] ?? 0) > 0,
-        ),
+        (r) =>
+            (r['exercises'] as List? ?? []).any((e) => concern(exposure(r, e))),
       )
       .length;
   return List.generate(7, (i) {
@@ -191,13 +277,20 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
         history.where((r) => r['date'].compareTo(dayKey(date)) < 0).toList()
           ..sort((a, b) => a['date'].compareTo(b['date']));
     final targets = <Row>[];
+    final check = before
+        .where((d) => d['responseDate'] == dayKey(date))
+        .lastOrNull?['shoulderResponse'];
     for (final name in split[i]) {
       final (kit, base, unit, cue) = catalogue[name]!;
       if (kit.isNotEmpty && !equipment.contains(kit)) continue;
       final exposures = [
         for (final r in prior)
           for (final e in (r['exercises'] as List? ?? []))
-            if (e['name'] == name && r['actual'] != 'Missed') e,
+            if (e['name'] == name &&
+                r['actual'] != 'Missed' &&
+                sameSlot(r, i, name) &&
+                (hasWork(e) || concern(e)))
+              exposure(r, e),
       ];
       final shoulderHistory = [
         for (final r in before)
@@ -211,7 +304,8 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
         for (final row in before)
           if (row['date'].compareTo(cutoff) >= 0 && row['actual'] != 'Missed')
             for (final entry in row['exercises'] ?? [])
-              if (entry['name'] == name) entry,
+              if (entry['name'] == name && (hasWork(entry) || concern(entry)))
+                exposure(row, entry),
       ].lastOrNull;
       final cardio = unit == 'km' || unit == 'minutes';
       var sets = cardio
@@ -221,26 +315,38 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
                 : number == 1
                 ? 3
                 : 4);
-      var reps = (last?['target'] as int?) ?? base;
+      num reps = (last?['target'] as num?) ?? base;
       final observed = last?['load'] as num?;
       num? load = observed;
+      bool supported = last?['supported'] == true;
+      final normalSets = sets;
+      final shoulder = loadsShoulder(name);
       var state = 'hold',
-          reason = 'Initial target. Record work and next-morning response.';
+          reason = 'Initial target. Log each work set and how it felt.';
       if (last != null) {
         final pain = last['pain'] as num?, next = last['next'] as num?;
         final actual = last['sets'] as List? ?? [];
+        final previousSets = last['plannedSets'] as int? ?? sets;
+        if (previousSets > 0) sets = math.min(sets, previousSets);
+        if (actual.isNotEmpty) sets = math.min(sets, actual.length);
+        final knownRecovery = !shoulder || recovered(last);
+        final recentWork = recent.any((r) => r['date'] == last['date']);
         final met =
             comparableWorkLoads(last) &&
             last['status'] == 'completed' &&
-            actual.length == (last['plannedSets'] ?? sets) &&
+            actual.isNotEmpty &&
+            actual.length == previousSets &&
             actual.every((v) => v >= reps);
         bool stalledWeek(List<Row> rows) => rows.any(
-          (r) => (r['exercises'] as List? ?? []).any(
-            (e) =>
-                e['name'] == name &&
-                (e['status'] != 'completed' ||
-                    (e['sets'] as List? ?? []).any((v) => v < e['target'])),
-          ),
+          (r) =>
+              r['actual'] != 'Missed' &&
+              sameSlot(r, i, name) &&
+              (r['exercises'] as List? ?? []).any(
+                (e) =>
+                    e['name'] == name &&
+                    (e['status'] != 'completed' ||
+                        (e['sets'] as List? ?? []).any((v) => v < e['target'])),
+              ),
         );
         final stalled =
             stalledWeek(recent) &&
@@ -258,39 +364,80 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
                   )
                   .toList(),
             );
-        if ((pain ?? 0) > 3 || (next ?? 0) > 0 || last['flag'] == true) {
+        if (cardio && ['symptoms', 'stopped'].contains(last['breathing'])) {
           state = 'regress';
+          reps = unit == 'km'
+              ? math.min(reps, math.max(.1, (reps * 7.5).floor() / 10))
+              : (reps * .75).floor().clamp(1, reps);
           reason =
-              'Logged shoulder pain was ${pain ?? "unrecorded"}/10 during and ${next ?? "unrecorded"}/10 next morning. Reduce loading and review focal symptoms.';
+              'Follow your asthma action plan. Only resume when recovered. Discuss repeated exercise symptoms with your asthma team.';
+        } else if (concern(last)) {
+          state = 'regress';
+          reason = ['worse', 'sore'].contains(last['response'])
+              ? 'Shoulder symptoms continued after training. Reduce work and avoid painful movements.'
+              : 'Shoulder during: ${pain ?? "unknown"}/10. Recovery: ${next ?? "unknown"}. Stop if pain returns. Review recurring symptoms with your physio.';
           if (last['flag'] == true) {
             sets = 0;
           } else {
             sets = 1;
-            reps = (reps * .8).ceil();
+            reps = math.min(reps, (reps * .8).ceil());
           }
         } else if (tired || soreDays >= 2 || number % 5 == 0) {
           state = 'deload';
-          sets = (sets * .6).ceil();
-          if (cardio) reps = (reps * .75).floor().clamp(1, reps);
+          sets = math.min(sets, (normalSets * .6).ceil());
+          if (cardio)
+            reps = unit == 'km'
+                ? math.min(reps, math.max(.1, (reps * 7.5).floor() / 10))
+                : (reps * .75).floor().clamp(1, reps);
           reason = tired
               ? 'Two high-fatigue sessions recorded.'
               : soreDays >= 2
               ? 'Repeated shoulder symptoms this week.'
               : 'Scheduled fifth-week deload.';
+        } else if (cardio) {
+          if (last['breathing'] == 'easy' &&
+              met &&
+              recentWork &&
+              knownRecovery &&
+              (last['difficulty'] ?? 10) <= 5 &&
+              (!shoulder || pain != null && pain <= 2) &&
+              number >= 3) {
+            final step = unit == 'km'
+                ? math.min(0.5, (reps + 1e-8).floor() / 10)
+                : math.min(2, (reps * .1).floor());
+            if (step > 0 && reps < base) {
+              reps = math.min(base, ((reps + step) * 10).round() / 10);
+              if (unit == 'minutes') reps = reps.toInt();
+              state = 'progress';
+              reason =
+                  'Easy breathing and completed target. Build gradually at conversational effort.';
+            } else {
+              reason = 'Maintain conversational aerobic work.';
+            }
+          } else {
+            reason =
+                'Keep cardio conversational. Log breathing and effort to build back gradually.';
+          }
         } else if (stalled) {
           reason =
               'Two unsuccessful exposures. Review fatigue, technique and recovery.';
         } else if (number >= 3 &&
             met &&
             pain != null &&
-            next == 0 &&
+            knownRecovery &&
+            (last['difficulty'] ?? 0) < 9 &&
             (last['rir'] ?? -1) >= 3 &&
             (last['rir'] ?? 5) <= 4 &&
-            recent.any((r) => (r['exercises'] as List? ?? []).contains(last))) {
+            recentWork) {
           state = 'progress';
           reason =
-              'Logged ${actual.join(" / ")} at ${last["rir"]} RIR and 0/10 next morning.';
-          if (name.startsWith('Assisted') && observed != null && observed > 0) {
+              'Logged ${actual.join(" / ")} at ${last["rir"]} RIR.${shoulder ? " Shoulder recovery confirmed." : ""}';
+          if (sets < normalSets && last['state'] != null) {
+            sets++;
+            reason += ' Restore one set at the same target.';
+          } else if (name.startsWith('Assisted') &&
+              observed != null &&
+              observed > 0) {
             load = observed * .95;
             reason +=
                 ' Use the closest available assistance at or above this target.';
@@ -305,29 +452,68 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
               reps >= 12) {
             load = observed * 1.025;
             reason += ' Choose an available weight within the 2.5% increase.';
-          } else if (!cardio) {
-            reps += 1;
           } else {
-            state = 'hold';
-            reason = 'Maintain conversational aerobic work.';
+            reps += 1;
           }
         } else {
           reason =
               'Hold until recent completed sets, RIR and recovery meet the progression criteria.';
         }
+        if (state == 'hold' && !cardio) {
+          if (!knownRecovery) {
+            reason = 'Shoulder recovery unconfirmed. No increase.';
+          } else if (!comparableWorkLoads(last)) {
+            reason =
+                'Working weights varied or were missing. Keep the easier load.';
+          } else if (!met && !stalled) {
+            reason = 'Last session did not match the full target.';
+          } else if (last['rir'] != null &&
+              (last['rir'] < 3 || last['rir'] > 4)) {
+            reason =
+                'Last effort was ${last["rir"]} RIR. Aim for 3–4 before progressing.';
+          }
+        }
+        if (name == 'Tuck L-sit' &&
+            last['stage'] == 0 &&
+            actual.isNotEmpty &&
+            actual.any((v) => v < last['target'])) {
+          supported = true;
+          state = 'regress';
+          reps = math.min(
+            reps,
+            actual.cast<num>().reduce(math.min).floor().clamp(1, base),
+          );
+          reason =
+              'Short of the hold target. Keep one foot supported and stop before shoulder discomfort.';
+        }
+        if (cardio &&
+            sets > 0 &&
+            actual.isNotEmpty &&
+            actual.first > 0 &&
+            actual.first < last['target'] &&
+            actual.first < reps) {
+          reps = unit == 'km'
+              ? (actual.first * 10).floor().clamp(1, 100000) / 10
+              : (actual.first as num).floor().clamp(1, base);
+          state = 'regress';
+          reason =
+              'Use the last distance or time completed as a ceiling. Warm up and keep the pace conversational.';
+        }
       }
       if (name == 'Assisted dip' &&
+          last != null &&
           state == 'progress' &&
-          exposures
-                  .where(
+          exposures.reversed
+                  .takeWhile(
                     (e) =>
                         e['status'] == 'completed' &&
                         e['pain'] == 0 &&
-                        e['next'] == 0,
+                        recovered(e),
                   )
                   .length <
               2) {
         state = 'hold';
+        sets = math.min(sets, last['plannedSets'] as int);
         load = observed;
         reps = last['target'];
         reason =
@@ -344,9 +530,11 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
                   .takeWhile(
                     (e) =>
                         e['stage'] == stage &&
+                        (e['supported'] == true) == supported &&
                         comparableWorkLoads(e) &&
                         e['status'] == 'completed' &&
-                        e['next'] == 0 &&
+                        recovered(e) &&
+                        (e['difficulty'] ?? 0) < 9 &&
                         (e['pain'] ?? 10) <= 3 &&
                         (e['rir'] ?? 0) >= 3 &&
                         (e['rir'] ?? 10) <= 4 &&
@@ -359,10 +547,15 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
           (name != 'Assisted pull-up' ||
               (last?['load'] ?? 100) == 0 &&
                   (baseline['Max strict pull-ups'] ?? 0) >= 3)) {
-        stage++;
-        reps = stage == 1 && name == 'Assisted pull-up' ? 2 : base;
+        if (supported) {
+          supported = false;
+          reps = math.min(reps, last!['target'] as num);
+        } else {
+          stage++;
+          reps = stage == 1 && name == 'Assisted pull-up' ? 2 : base;
+        }
         load = null;
-        sets = 2;
+        sets = math.min(2, last!['plannedSets'] as int);
         reason =
             'Two successful exposures and readiness confirmed. Begin the next variation at reduced volume.';
       }
@@ -380,14 +573,29 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
             .toInt();
       }
       if (previousStage == stage && state == 'regress' && stage > 0) stage--;
-      if (withinWeek != null &&
-          ((withinWeek['pain'] ?? 0) > 3 || (withinWeek['next'] ?? 0) > 0)) {
+      if (last != null && state != 'progress') {
+        load = conservativeLoad(last);
+      }
+      if (withinWeek != null && concern(withinWeek)) {
         sets = 1;
         state = 'regress';
         reason =
             'This week’s latest exposure exceeded the shoulder limit. Reduce the next exposure.';
-        reps = (base * .8).ceil();
-        load = withinWeek['load'];
+        reps = math.min(reps, (withinWeek['target'] * .8).ceil() as int);
+        load = conservativeLoad(withinWeek);
+      }
+      if (shoulder && ['sore', 'worse'].contains(check)) {
+        state = 'regress';
+        stage = math.min(stage, previousStage);
+        if (last != null) {
+          reps = math.min(reps, last['target'] as num);
+          load = conservativeLoad(last);
+          supported = last['supported'] == true || supported;
+        }
+        sets = check == 'worse' ? 0 : math.min(1, sets);
+        reason = check == 'worse'
+            ? 'Shoulder symptoms worsened. Skip shoulder loading and seek clinical advice.'
+            : 'Still sore. Avoid any painful loading and stop if symptoms increase.';
       }
       if (suspended &&
           ![
@@ -403,14 +611,19 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
       targets.add({
         'name': name,
         'stage': stage,
-        'variation': stages?[stage] ?? name,
+        'variation': supported
+            ? 'Foot-supported tuck L-sit'
+            : stages?[stage] ?? name,
+        if (supported) 'supported': true,
         'plannedSets': sets,
         'target': reps,
         'unit': unit,
         'load': load,
         'state': state,
         'reason': reason,
-        'cue': cue,
+        'cue': supported
+            ? 'Keep one foot down to unload the shoulders. Stop if uncomfortable.'
+            : cue,
         'restSeconds': prehab.contains(name) ? 75 : 150,
       });
     }

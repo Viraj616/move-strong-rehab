@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart' hide Row;
 import 'package:flutter/services.dart';
@@ -9,6 +10,7 @@ import 'demo.dart';
 import 'appearance.dart';
 import 'set_entry.dart';
 import 'update_tile.dart';
+import 'weekly_review.dart';
 
 class GymApp extends StatefulWidget {
   const GymApp({super.key});
@@ -16,7 +18,7 @@ class GymApp extends StatefulWidget {
   State<GymApp> createState() => _GymState();
 }
 
-class _GymState extends State<GymApp> {
+class _GymState extends State<GymApp> with WidgetsBindingObserver {
   late SharedPreferences prefs;
   List<Row> logs = [];
   Row history = {}, baseline = {};
@@ -24,9 +26,42 @@ class _GymState extends State<GymApp> {
   bool ready = false;
   int page = 0;
   DateTime week = monday(DateTime.now());
+  DateTime currentWeek = monday(DateTime.now());
+  bool get android =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  late final review = ReviewSync(
+    () => reviewSnapshot(DateTime.now(), evidence, baseline),
+  );
+  List<Row> get evidence {
+    final dates = logs.map((r) => r['date']).toSet();
+    return [
+      ...historyEvidence(history).where((r) => !dates.contains(r['date'])),
+      ...logs,
+    ];
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!ready || state != AppLifecycleState.resumed) return;
+    setState(() {
+      final now = monday(DateTime.now());
+      if (week == currentWeek) week = now;
+      currentWeek = now;
+    });
+    if (android) unawaited(review.resume());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    review.dispose();
+    super.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     load();
   }
 
@@ -47,7 +82,9 @@ class _GymState extends State<GymApp> {
         /* Original backup remains accessible. */
       }
     }
-    if (mounted) setState(() => ready = true);
+    if (!mounted) return;
+    setState(() => ready = true);
+    if (android) unawaited(review.resume());
   }
 
   Future<void> save() async {
@@ -61,6 +98,46 @@ class _GymState extends State<GymApp> {
       }),
     ))
       throw StateError('Device save failed');
+    if (android) unawaited(review.sync());
+  }
+
+  Future<void> checkShoulder(String date) async {
+    if (date != dayKey(DateTime.now())) return;
+    final prior = pendingShoulderCheck(logs, date);
+    if (prior == null) return;
+    final answer = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('How did your shoulder feel?'),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+            child: Text(
+              "After ${prior['actual']} on ${prior['date']}, including the following morning.",
+            ),
+          ),
+          for (final choice in const {
+            'settled': 'Settled back to normal',
+            'sore': 'Stayed sore',
+            'worse': 'Got worse',
+            'unknown': 'Not sure · keep it unknown',
+          }.entries)
+            SimpleDialogOption(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 15),
+              onPressed: () => Navigator.pop(ctx, choice.key),
+              child: Text(
+                choice.value,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (answer == null || !mounted) return;
+    prior['shoulderResponse'] = answer;
+    prior['responseDate'] = date;
+    await save();
+    if (mounted) setState(() {});
   }
 
   Future<String?> input(String title, String initial) async {
@@ -187,11 +264,7 @@ class _GymState extends State<GymApp> {
   Widget build(BuildContext context) {
     if (!ready)
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    final dates = logs.map((r) => r['date']).toSet();
-    final evidence = [
-      ...historyEvidence(history).where((r) => !dates.contains(r['date'])),
-      ...logs,
-    ];
+    final evidence = this.evidence;
     final plan = draft(week, evidence, baseline: baseline);
     return Scaffold(
       appBar: AppBar(
@@ -205,10 +278,7 @@ class _GymState extends State<GymApp> {
                   week: week,
                   recorded: [
                     for (final d in plan)
-                      logs.any(
-                        (l) =>
-                            l['date'] == d['date'] && l['actual'] != 'Missed',
-                      ),
+                      logs.any((l) => l['date'] == d['date'] && hasTraining(l)),
                   ],
                   active: [
                     for (final d in plan) (d['targets'] as List).isNotEmpty,
@@ -233,8 +303,10 @@ class _GymState extends State<GymApp> {
                       subtitle: Text(
                         '${(day['targets'] as List).length > 0 ? "${day['targets'].length} exercises · " : ""}${logs.any((l) => l['date'] == day['date'] && l['actual'] == 'Missed')
                             ? 'Missed'
-                            : logs.any((l) => l['date'] == day['date'])
+                            : logs.any((l) => l['date'] == day['date'] && hasTraining(l))
                             ? 'Logged'
+                            : logs.any((l) => l['date'] == day['date'])
+                            ? 'Saved · no work sets'
                             : day['title'] == 'Rest'
                             ? 'Rest'
                             : day['date'] == dayKey(DateTime.now())
@@ -247,14 +319,25 @@ class _GymState extends State<GymApp> {
                               final old = logs
                                   .where((l) => l['date'] == day['date'])
                                   .firstOrNull;
+                              if (old == null) await checkShoulder(day['date']);
+                              if (!context.mounted) return;
+                              final revised = draft(
+                                week,
+                                this.evidence,
+                                baseline: baseline,
+                              );
                               final result = await Navigator.push<Row>(
                                 context,
                                 MaterialPageRoute(
                                   builder: (_) => Session(
-                                    day: old?['plan'] ?? day,
+                                    day:
+                                        old?['plan'] ??
+                                        revised.firstWhere(
+                                          (d) => d['date'] == day['date'],
+                                        ),
                                     old: old,
                                     history: logs,
-                                    options: plan,
+                                    options: revised,
                                   ),
                                 ),
                               );
@@ -264,11 +347,12 @@ class _GymState extends State<GymApp> {
                                 );
                                 logs.add(result);
                                 await save();
-                                setState(() {});
+                                if (mounted) setState(() {});
                               }
                             },
                     ),
                   ),
+                WeeklyReview(week, evidence, baseline),
                 FilledButton.icon(
                   icon: const Icon(Icons.copy),
                   label: const Text('Export week'),
@@ -327,6 +411,7 @@ class _GymState extends State<GymApp> {
                     title: const Text('Restore full backup'),
                     onTap: () => backup(true),
                   ),
+                  ReviewDestination(review),
                 ],
                 if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
                   ListTile(
@@ -457,6 +542,8 @@ class _GymState extends State<GymApp> {
                   ExpansionTile(
                     title: Text('${l['date']} · ${l['actual']}'),
                     children: [
+                      if (l['shoulderResponse'] != null)
+                        Text("After training · ${l['shoulderResponse']}"),
                       for (final e in l['exercises'])
                         ListTile(
                           title: Text(e['name']),
@@ -612,7 +699,11 @@ class _SessionState extends State<Session> {
                           borderRadius: BorderRadius.circular(10),
                         ),
                         child: Text(
-                          "${e['plannedSets']} × ${e['target']} ${e['unit']} · rest ${e['restSeconds']} s · RIR 3–4",
+                          e['plannedSets'] == 0
+                              ? 'Skip this exercise'
+                              : e['unit'] == 'km' || e['unit'] == 'minutes'
+                              ? "${e['target']} ${e['unit']} · conversational pace"
+                              : "${e['plannedSets']} × ${e['target']} ${e['unit']} · rest ${e['restSeconds']} s · RIR 3–4",
                           style: const TextStyle(
                             fontWeight: FontWeight.w700,
                             color: ink,
@@ -620,12 +711,12 @@ class _SessionState extends State<Session> {
                         ),
                       ),
                       Text(e['cue']),
-                      if (e['load'] != null)
+                      if (e['load'] != null && e['plannedSets'] != 0)
                         Text(
                           'Resistance or assistance target: ${e['load']} kg',
                         ),
                       const Text(
-                        'Keep shoulder pain at or below 3/10 and record the next-morning response. Stop for focal plate pain.',
+                        'Keep shoulder pain at or below 3/10. Stop for focal plate pain. Check in once at your next workout.',
                       ),
                       Text(e['reason']),
                       ExpansionTile(
@@ -643,7 +734,8 @@ class _SessionState extends State<Session> {
                       SetEntry(e),
                       earlierSets(e),
                       const SizedBox(height: 12),
-                      field(e, 'rir', 'RIR', numeric: true, max: 10),
+                      if (e['unit'] != 'km' && e['unit'] != 'minutes')
+                        field(e, 'rir', 'RIR', numeric: true, max: 10),
                       const SizedBox(height: 10),
                       field(
                         e,
@@ -653,15 +745,37 @@ class _SessionState extends State<Session> {
                         max: 10,
                       ),
                       const SizedBox(height: 10),
-                      field(
-                        e,
-                        'next',
-                        'Shoulder next morning (0–10)',
-                        numeric: true,
-                        max: 10,
-                      ),
+                      if (e['next'] != null)
+                        Text("Previous next-morning score · ${e['next']}/10"),
+                      if (e['unit'] == 'km' || e['unit'] == 'minutes')
+                        DropdownButtonFormField<String>(
+                          initialValue: e['breathing'],
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Breathing during cardio',
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'easy',
+                              child: Text('Easy · usual reliever plan'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'symptoms',
+                              child: Text('Symptoms or extra reliever'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'stopped',
+                              child: Text('Had to stop'),
+                            ),
+                          ],
+                          onChanged: (v) => e['breathing'] = v,
+                        ),
                       DropdownButtonFormField<String>(
                         initialValue: e['status'],
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Exercise status',
+                        ),
                         items: [
                           for (final v in ['completed', 'modified', 'skipped'])
                             DropdownMenuItem(value: v, child: Text(v)),
@@ -689,6 +803,7 @@ class _SessionState extends State<Session> {
               ),
             DropdownButtonFormField<String>(
               initialValue: log['actual'],
+              isExpanded: true,
               decoration: const InputDecoration(
                 labelText: 'Session actually performed',
               ),

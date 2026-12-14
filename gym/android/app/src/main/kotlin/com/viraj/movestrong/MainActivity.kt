@@ -10,11 +10,13 @@ import io.flutter.plugin.common.MethodChannel
 import java.util.Calendar
 
 class MainActivity : FlutterActivity() {
+    private val reviewFile by lazy { ReviewFile(this) }
     private var exportResult: MethodChannel.Result? = null
     private var exportText: String? = null
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         AppUpdates(this).register(engine)
+        reviewFile.register(engine)
         MethodChannel(engine.dartExecutor.binaryMessenger,"move_strong/backup").setMethodCallHandler { call, result ->
             if(call.method !in listOf("export","restore")){ result.notImplemented(); return@setMethodCallHandler }
             if(exportResult != null){ result.error("busy","Another export is open",null); return@setMethodCallHandler }
@@ -43,6 +45,10 @@ class MainActivity : FlutterActivity() {
     }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
         super.onActivityResult(requestCode,resultCode,data)
+        if (requestCode == ReviewFile.REQUEST) {
+            reviewFile.onPicked(resultCode, data)
+            return
+        }
         if(requestCode!=711 && requestCode!=712)return
         val reply=exportResult ?: return
         try {
