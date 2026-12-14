@@ -266,6 +266,10 @@ class _GymState extends State<GymApp> with WidgetsBindingObserver {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     final evidence = this.evidence;
     final plan = draft(week, evidence, baseline: baseline);
+    final savedTargets = {
+      for (final l in logs)
+        if (l['plan']?['targets'] is List) l['date']: l['plan']['targets'] as List,
+    };
     return Scaffold(
       appBar: AppBar(
         title: Text(page == 0 ? 'Training week' : 'Progress & history'),
@@ -301,7 +305,7 @@ class _GymState extends State<GymApp> with WidgetsBindingObserver {
                           : const Icon(Icons.chevron_right),
                       title: Text(day['title']),
                       subtitle: Text(
-                        '${(day['targets'] as List).length > 0 ? "${day['targets'].length} exercises · " : ""}${logs.any((l) => l['date'] == day['date'] && l['actual'] == 'Missed')
+                        '${(savedTargets[day['date']] ?? day['targets']).isNotEmpty ? "${(savedTargets[day['date']] ?? day['targets']).length} exercises · " : ""}${logs.any((l) => l['date'] == day['date'] && l['actual'] == 'Missed')
                             ? 'Missed'
                             : logs.any((l) => l['date'] == day['date'] && hasTraining(l))
                             ? 'Logged'
@@ -461,13 +465,15 @@ class _GymState extends State<GymApp> with WidgetsBindingObserver {
                     }
                   },
                 ),
-                const Text(
-                  '23 Nov baseline · 3–4 strict pull-ups, about 15 push-ups. Shoulder feels fine after two weeks off.',
-                ),
+                _FloorGoal(bestFloorSet(logs)),
                 for (final name in [
                   'Assisted pull-up',
                   'Tuck L-sit',
-                  'Push-up',
+                  floorPushUp,
+                  inclinePlus,
+                  if (logs.any((l) => (l['exercises'] as List).any(
+                    (e) => e['name'] == 'Push-up',
+                  ))) 'Push-up',
                   'Seated leg press',
                   'DB Romanian deadlift',
                   'DB bench press',
@@ -487,7 +493,7 @@ class _GymState extends State<GymApp> with WidgetsBindingObserver {
                                 children: [
                                   SetHistory(e),
                                   Text(
-                                    "Shoulder during ${e['pain'] ?? '—'}, next morning ${e['next'] ?? '—'}",
+                                    "Shoulder during ${e['pain'] ?? '—'} · recovery ${e['next'] ?? r['shoulderResponse'] ?? 'unknown'}",
                                   ),
                                 ],
                               ),
@@ -580,6 +586,33 @@ class _GymState extends State<GymApp> with WidgetsBindingObserver {
       ),
     );
   }
+}
+
+class _FloorGoal extends StatelessWidget {
+  const _FloorGoal(this.best);
+  final int best;
+
+  @override
+  Widget build(BuildContext context) => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Goal · $pushUpGoal pain-free floor push-ups',
+              style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 10),
+          LinearProgressIndicator(
+            value: (best / pushUpGoal).clamp(0.0, 1.0).toDouble(),
+          ),
+          const SizedBox(height: 8),
+          Text(best == 0
+              ? 'Your first controlled, pain-free set will count once recovery is confirmed.'
+              : 'Best confirmed set · $best reps'),
+        ],
+      ),
+    ),
+  );
 }
 
 class Session extends StatefulWidget {
@@ -703,22 +736,32 @@ class _SessionState extends State<Session> {
                               ? 'Skip this exercise'
                               : e['unit'] == 'km' || e['unit'] == 'minutes'
                               ? "${e['target']} ${e['unit']} · conversational pace"
-                              : "${e['plannedSets']} × ${e['target']} ${e['unit']} · rest ${e['restSeconds']} s · RIR 3–4",
+                              : "${e['plannedSets']} × ${repLabel(e)} ${e['unit']} · rest ${e['restSeconds']} s · RIR 3–4",
                           style: const TextStyle(
                             fontWeight: FontWeight.w700,
                             color: ink,
                           ),
                         ),
                       ),
-                      Text(e['cue']),
+                      if (e['plannedSets'] != 0) Text(e['cue']),
                       if (e['load'] != null && e['plannedSets'] != 0)
                         Text(
                           'Resistance or assistance target: ${e['load']} kg',
                         ),
-                      const Text(
-                        'Keep shoulder pain at or below 3/10. Stop for focal plate pain. Check in once at your next workout.',
+                      Text(
+                        isPushPractice(e['name'])
+                            ? 'Stop if pain exceeds 2/10, form slips or you feel sharp pain near the plate. Check that symptoms are no worse the next morning.'
+                            : 'Keep shoulder pain at or below 3/10. Stop for focal plate pain. Check in once at your next workout.',
                       ),
                       Text(e['reason']),
+                      if (isPushPractice(e['name']) && e['plannedSets'] > 0)
+                        const ExpansionTile(
+                          title: Text('Optional warm-up · wall push-up plus'),
+                          children: [
+                            Text('If comfortable, use the wall for a few easy reps. With straight arms, gently push away without shrugging. No work sets required.'),
+                            MotionDemo('Wall push-up plus'),
+                          ],
+                        ),
                       ExpansionTile(
                         title: const Text('Base movement demo'),
                         children: [MotionDemo(e['name'])],
@@ -773,14 +816,26 @@ class _SessionState extends State<Session> {
                       DropdownButtonFormField<String>(
                         initialValue: e['status'],
                         isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Exercise status',
+                        decoration: InputDecoration(
+                          labelText: isPushPractice(e['name'])
+                              ? 'Status · confirm form'
+                              : 'Exercise status',
                         ),
                         items: [
                           for (final v in ['completed', 'modified', 'skipped'])
-                            DropdownMenuItem(value: v, child: Text(v)),
+                            DropdownMenuItem(
+                              value: v,
+                              child: Text(isPushPractice(e['name']) && v == 'completed'
+                                  ? 'Completed · controlled reps'
+                                  : v),
+                            ),
                         ],
-                        onChanged: (v) => e['status'] = v,
+                        onChanged: (v) {
+                          e['status'] = v;
+                          if (isPushPractice(e['name'])) {
+                            e['controlled'] = v == 'completed';
+                          }
+                        },
                       ),
                       CheckboxListTile(
                         title: const Text(
@@ -789,7 +844,8 @@ class _SessionState extends State<Session> {
                         value: e['flag'] == true,
                         onChanged: (v) => setState(() => e['flag'] = v),
                       ),
-                      if (e['plannedSets'] == 0)
+                      if (e['plannedSets'] == 0 &&
+                          (!isPushPractice(e['name']) || e['suspended'] == true))
                         CheckboxListTile(
                           title: const Text(
                             'Clinician reviewed and cleared gradual reloading',

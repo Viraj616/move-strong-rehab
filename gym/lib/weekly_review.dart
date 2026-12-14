@@ -48,6 +48,7 @@ Map<String, dynamic> reviewSnapshot(
       'flag',
       'cleared',
       'skillReady',
+      'controlled',
       'breathing',
     ]),
     'sets': [
@@ -278,7 +279,7 @@ class WeeklyReview extends StatelessWidget {
                     ListTile(
                       title: Text("${t['variation']} · ${t['state']}"),
                       subtitle: Text(
-                        "${t['plannedSets']} × ${t['target']} ${t['unit']}${(t['load'] ?? 0) > 0 ? ' · ${t['load']} kg${t['name'].startsWith('Assisted') ? ' assist' : ''}' : ''}\n${t['reason']}",
+                        "${t['plannedSets']} × ${repLabel(t)} ${t['unit']}${(t['load'] ?? 0) > 0 ? ' · ${t['load']} kg${t['name'].startsWith('Assisted') ? ' assist' : ''}' : ''}\n${t['reason']}",
                       ),
                     ),
                 ],

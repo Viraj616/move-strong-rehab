@@ -17,6 +17,8 @@ const poses = <String, List<int>>{
   'tuck': [42, 28, 44, 52, 29, 45, 30, 60, 41, 42, 40, 56],
   'plank': [60, 40, 41, 50, 26, 57, 13, 64, 60, 53, 60, 66],
   'low': [60, 53, 40, 58, 26, 61, 13, 64, 71, 58, 60, 66],
+  'inclineTop': [53, 26, 36, 47, 25, 61, 12, 77, 61, 36, 69, 46],
+  'inclineLow': [67, 39, 44, 55, 29, 66, 12, 77, 56, 46, 69, 46],
   'bench': [59, 51, 37, 51, 23, 63, 23, 80, 60, 39, 60, 25],
   'benchLow': [59, 51, 37, 51, 23, 63, 23, 80, 72, 55, 67, 42],
   'pike': [52, 48, 38, 26, 23, 46, 12, 69, 57, 57, 63, 68],
@@ -45,6 +47,8 @@ const frames = {
   'Assisted dip': ['support', 'dip'],
   'Pike hold': ['pike', 'pike'],
   'Push-up': ['plank', 'low'],
+  'Floor push-up': ['plank', 'low'],
+  'Incline push-up plus': ['inclineTop', 'inclineLow'],
   'Glute bridge': ['bridge', 'bridgeEnd'],
   'Easy run': ['run', 'runEnd'],
 };
@@ -86,8 +90,24 @@ class _Pose extends CustomPainter {
     final a = poses[pair[0]]!,
         b = poses[pair[1]]!,
         t = Curves.easeInOut.transform(animation.value);
-    Offset point(int i) =>
-        Offset(a[i] + (b[i] - a[i]) * t, a[i + 1] + (b[i + 1] - a[i + 1]) * t);
+    final incline = name == 'Incline push-up plus';
+    final phase = incline ? ((t - .2) / .8).clamp(0.0, 1.0).toDouble() : t;
+    final reach = incline && t < .2 ? 1 - t / .2 : 0.0;
+    Offset point(int i) {
+      final shift = i == 0 ? reach : i == 8 ? reach * .5 : 0.0;
+      return Offset(
+        a[i] + (b[i] - a[i]) * phase - 1.5 * shift,
+        a[i + 1] + (b[i + 1] - a[i + 1]) * phase - 2 * shift,
+      );
+    }
+    if (incline) {
+      final rail = Paint()
+        ..color = const Color(0xff83968d)
+        ..strokeWidth = 3;
+      canvas.drawLine(const Offset(62, 49), const Offset(94, 49), rail);
+      canvas.drawLine(const Offset(75, 49), const Offset(75, 80), rail);
+      canvas.drawLine(const Offset(6, 80), const Offset(94, 80), rail);
+    }
     final pen = Paint()
       ..color = const Color(0xff245941)
       ..strokeWidth = 4

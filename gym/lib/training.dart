@@ -184,6 +184,22 @@ const catalogue = <String, (String, int, String, String)>{
     'reps',
     'At the top gently push the wall away without shrugging.',
   ),
+  inclinePlus: (
+    '',
+    6,
+    'reps',
+    'Use a sturdy high counter or fixed rail. Keep your body straight. '
+        'After pressing up, gently push the support away with straight arms '
+        'and let your shoulder blades spread without shrugging. Keep the same height.',
+  ),
+  floorPushUp: (
+    '',
+    3,
+    'reps',
+    'Practise before other presses. Keep a straight line from head to heels, '
+        'lower only as far as comfortable and press up evenly. '
+        'Leave three good reps in reserve. Skip dips if they hurt.',
+  ),
   'DB bench press': (
     'dumbbells',
     8,
@@ -226,6 +242,155 @@ const split = [
   ['Easy run'],
   <String>[],
 ];
+
+const inclinePlus = 'Incline push-up plus';
+const floorPushUp = 'Floor push-up';
+const pushUpGoal = 10;
+bool isPushPractice(String name) => name == inclinePlus || name == floorPushUp;
+
+String repLabel(Row e) => e['name'] == inclinePlus &&
+        e['state'] != 'regress' && e['state'] != 'deload' && e['target'] < 8
+    ? "${e['target']}–8"
+    : "${e['target']}";
+
+// Keep past weeks and old exercise names available to history and imports.
+// Never reuse a wall or unspecified push-up target as a floor prescription.
+List<String> sessionExercises(DateTime date, int index) {
+  if (dayKey(date).compareTo('2026-12-14') < 0) return split[index];
+  return [
+    if (index == 3) floorPushUp,
+    for (final name in split[index])
+      if (name != 'Wall push-up plus' && name != 'Push-up') name,
+    if (index == 1 || index == 5) inclinePlus,
+  ];
+}
+
+bool _cleanPush(Row e) {
+  final work = e['sets'] as List? ?? [];
+  return e['status'] == 'completed' &&
+      e['controlled'] == true &&
+      e['flag'] != true &&
+      (e['pain'] ?? 10) <= 2 &&
+      recovered(e) &&
+      (e['rir'] ?? 0) >= 3 &&
+      (e['difficulty'] ?? 0) < 9 &&
+      (e['load'] ?? 0) == 0 &&
+      comparableWorkLoads(e) &&
+      work.isNotEmpty &&
+      work.length == e['plannedSets'] &&
+      work.every((n) => n >= e['target']);
+}
+
+int bestFloorSet(List<Row> history) {
+  var best = 0;
+  for (final day in history) {
+    if (day['actual'] == 'Missed') continue;
+    for (final e in (day['exercises'] as List? ?? []).cast<Row>()) {
+      if (e['name'] != floorPushUp || e['controlled'] != true ||
+          e['pain'] != 0 || e['flag'] == true || !recovered(exposure(day, e)) ||
+          e['status'] != 'completed' || (e['load'] ?? 0) != 0 ||
+          !comparableWorkLoads(e)) continue;
+      for (final value in (e['sets'] as List? ?? []).whereType<int>()) {
+        best = math.max(best, value);
+      }
+    }
+  }
+  return best;
+}
+
+Row _pushPractice({
+  required String name,
+  required List<Row> before,
+  required DateTime date,
+  required bool suspended,
+  required bool deload,
+  required String? check,
+}) {
+  final incline = name == inclinePlus;
+  final (_, base, unit, cue) = catalogue[name]!;
+  final cap = incline ? 8 : pushUpGoal;
+  final week = dayKey(monday(date));
+  final priorWeek = dayKey(monday(date).subtract(const Duration(days: 7)));
+  final all = [
+    for (final d in before)
+      if (d['actual'] != 'Missed')
+        for (final e in (d['exercises'] as List? ?? []).cast<Row>())
+          if (isPushPractice(e['name']) && (hasWork(e) || concern(e)))
+            exposure(d, e),
+  ];
+  final same = all.where((e) => e['name'] == name).toList();
+  final previous = same.where((e) => e['date'].compareTo(week) < 0).toList();
+  final last = previous.lastOrNull;
+  final thisWeek = same.where((e) => e['date'].compareTo(week) >= 0).toList();
+  final latest = same.lastOrNull;
+  var reps = (latest?['target'] as int? ?? base).clamp(1, cap).toInt();
+  var sets = 2;
+  var state = 'hold';
+  var reason = incline
+      ? 'Start at six reps. Build to eight with the same support height.'
+      : 'Start with two sets of three. Build towards ten pain-free reps in one set.';
+  final lastPractice = all.lastOrNull;
+  final yesterday = dayKey(date.subtract(const Duration(days: 1)));
+  final priorPress = before.any((d) => d['date'] == yesterday &&
+      d['actual'] != 'Missed' && (d['exercises'] as List? ?? []).cast<Row>().any(
+        (e) => hasWork(e) && (isPushPractice(e['name']) ||
+            e['name'] == 'DB bench press' || e['name'] == 'Assisted dip')));
+  final recentProblem = lastPractice != null &&
+      lastPractice['date'].compareTo(priorWeek) >= 0 &&
+      (concern(lastPractice) || (lastPractice['pain'] ?? 0) > 2);
+  if (suspended || check == 'worse' || check == 'sore') {
+    sets = 0;
+    state = 'regress';
+    reason = suspended
+        ? 'Focal symptoms or surgery recorded. Seek clinical review before reloading.'
+        : 'Shoulder symptoms worsened or persisted. Skip pressing and seek advice if symptoms continue.';
+  } else if (priorPress || thisWeek.where(hasWork).length >= (incline ? 2 : 1)) {
+    sets = 0;
+    reason = 'Allow recovery after pressing. Do not make up missed sets.';
+  } else if (recentProblem || (latest != null &&
+      (concern(latest) || (latest['pain'] ?? 0) > 2))) {
+    state = 'regress';
+    sets = 1;
+    reps = math.min(reps, base);
+    reason = 'Previous push-up symptoms exceeded the limit. Only try a short set if settled. Stop if discomfort returns.';
+  } else if (deload) {
+    sets = 1;
+    state = 'deload';
+    reason = 'Reduced week. Keep one easy set and do not increase reps.';
+  } else if (thisWeek.isNotEmpty) {
+    final first = thisWeek.last;
+    sets = math.min(2, first['plannedSets'] as int? ?? 2);
+    reason = 'Repeat the earlier target. Review both incline sessions together next week.';
+  } else if (last != null) {
+    sets = (last['plannedSets'] as int? ?? 2).clamp(1, 2).toInt();
+    final recent = last['date'].compareTo(priorWeek) >= 0;
+    final stable = recent && _cleanPush(last) &&
+        (lastPractice == null || recovered(lastPractice));
+    final pair = previous.length >= 2 &&
+        previous.reversed.take(2).every((e) =>
+            _cleanPush(e) && e['target'] == reps && e['plannedSets'] == 2 &&
+            e['date'].compareTo(dayKey(monday(date).subtract(const Duration(days: 14)))) >= 0);
+    if (stable && sets == 1) {
+      state = 'progress';
+      sets = 2;
+      reason = 'Recovery confirmed after one controlled set. Restore the second set only.';
+    } else if (stable && pair && reps < cap) {
+      state = 'progress';
+      reps++;
+      reason = 'Two controlled sessions at target with settled recovery. Add one rep per set.';
+    } else {
+      reason = reps == cap
+          ? 'Keep this target. Aim for smooth, pain-free reps.'
+          : 'Hold until two controlled sessions meet the target with at least three reps in reserve and settled recovery.';
+    }
+  }
+  return {
+    'name': name, 'variation': name, 'stage': 0, 'plannedSets': sets,
+    if (suspended) 'suspended': true,
+    'target': reps, 'unit': unit, 'load': null, 'state': state,
+    'reason': reason, 'cue': cue, 'restSeconds': incline ? 90 : 150,
+  };
+}
 
 const pathways = {
   'Assisted pull-up': [
@@ -280,7 +445,7 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
     final check = before
         .where((d) => d['responseDate'] == dayKey(date))
         .lastOrNull?['shoulderResponse'];
-    for (final name in split[i]) {
+    for (final name in sessionExercises(date, i)) {
       final (kit, base, unit, cue) = catalogue[name]!;
       if (kit.isNotEmpty && !equipment.contains(kit)) continue;
       final exposures = [
@@ -299,6 +464,13 @@ List<Row> draft(DateTime week, List<Row> history, {Row baseline = const {}}) {
       ];
       final suspended =
           shoulderHistory.isNotEmpty && shoulderHistory.last['flag'] == true;
+      if (isPushPractice(name)) {
+        targets.add(_pushPractice(
+          name: name, before: before, date: date, suspended: suspended,
+          deload: tired || soreDays >= 2 || number % 5 == 0, check: check,
+        ));
+        continue;
+      }
       final last = exposures.lastOrNull;
       final withinWeek = [
         for (final row in before)
